@@ -197,6 +197,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 
 		addUsedChannel(c, channel.Id)
+		relayInfo.ResetStreamAttemptState()
 		bodyStorage, bodyErr := common.GetBodyStorage(c)
 		if bodyErr != nil {
 			// Ensure consistent 413 for oversized bodies even when error occurs later (e.g., retry path)
@@ -209,6 +210,8 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 		c.Request.Body = io.NopCloser(bodyStorage)
 
+		bufferedWriter, originalWriter := startRelayAttemptResponseBuffer(c, relayInfo)
+
 		switch relayFormat {
 		case types.RelayFormatOpenAIRealtime:
 			newAPIError = relay.WssHelper(c, relayInfo)
@@ -219,6 +222,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		default:
 			newAPIError = relayHandler(c, relayInfo)
 		}
+		newAPIError = finishRelayAttemptResponseBuffer(c, originalWriter, bufferedWriter, newAPIError)
 
 		if newAPIError == nil {
 			relayInfo.LastError = nil
@@ -228,9 +232,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		newAPIError = service.NormalizeViolationFeeError(newAPIError)
 		relayInfo.LastError = newAPIError
 
-		processChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError)
+		willRetry := shouldRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry())
+		processChannelError(c, relayInfo, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError, !willRetry)
 
-		if !shouldRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry()) {
+		if !willRetry {
 			break
 		}
 	}
@@ -241,6 +246,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		logger.LogInfo(c, retryLogStr)
 	}
 	if newAPIError != nil {
+		recordRelayErrorLogOnce(c, relayInfo, newAPIError)
 		gopool.Go(func() {
 			perfmetrics.RecordRelaySample(relayInfo, false, 0)
 		})
@@ -258,6 +264,42 @@ func addUsedChannel(c *gin.Context, channelId int) {
 	useChannel := c.GetStringSlice("use_channel")
 	useChannel = append(useChannel, fmt.Sprintf("%d", channelId))
 	c.Set("use_channel", useChannel)
+}
+
+func shouldBufferRelayAttemptResponse(info *relaycommon.RelayInfo) bool {
+	if info == nil || info.IsStream {
+		return false
+	}
+	switch info.RelayMode {
+	case relayconstant.RelayModeImagesGenerations, relayconstant.RelayModeImagesEdits:
+		return true
+	default:
+		return false
+	}
+}
+
+func startRelayAttemptResponseBuffer(c *gin.Context, info *relaycommon.RelayInfo) (*bufferedResponseWriter, gin.ResponseWriter) {
+	if !shouldBufferRelayAttemptResponse(info) {
+		return nil, nil
+	}
+	originalWriter := c.Writer
+	bufferedWriter := newBufferedResponseWriter(originalWriter)
+	c.Writer = bufferedWriter
+	return bufferedWriter, originalWriter
+}
+
+func finishRelayAttemptResponseBuffer(c *gin.Context, originalWriter gin.ResponseWriter, bufferedWriter *bufferedResponseWriter, relayErr *types.NewAPIError) *types.NewAPIError {
+	if bufferedWriter == nil {
+		return relayErr
+	}
+	c.Writer = originalWriter
+	if relayErr != nil {
+		return relayErr
+	}
+	if err := bufferedWriter.FlushTo(originalWriter); err != nil {
+		return types.NewErrorWithStatusCode(err, types.ErrorCodeBadResponse, http.StatusInternalServerError, types.ErrOptionWithSkipRetry())
+	}
+	return nil
 }
 
 func fastTokenCountMetaForPricing(request dto.Request) *types.TokenCountMeta {
@@ -325,12 +367,6 @@ func shouldRetry(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) b
 	if openaiErr == nil {
 		return false
 	}
-	if service.ShouldSkipRetryAfterChannelAffinityFailure(c) {
-		return false
-	}
-	if types.IsChannelError(openaiErr) {
-		return true
-	}
 	if types.IsSkipRetryError(openaiErr) {
 		return false
 	}
@@ -339,6 +375,9 @@ func shouldRetry(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) b
 	}
 	if _, ok := c.Get("specific_channel_id"); ok {
 		return false
+	}
+	if types.IsChannelError(openaiErr) {
+		return true
 	}
 	code := openaiErr.StatusCode
 	if code >= 200 && code < 300 {
@@ -350,10 +389,32 @@ func shouldRetry(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) b
 	if operation_setting.IsAlwaysSkipRetryCode(openaiErr.GetErrorCode()) {
 		return false
 	}
+	if service.ShouldSkipRetryAfterChannelAffinityFailure(c) && !shouldBypassChannelAffinitySkipRetry(openaiErr) {
+		return false
+	}
 	return operation_setting.ShouldRetryByStatusCode(code)
 }
 
-func processChannelError(c *gin.Context, channelError types.ChannelError, err *types.NewAPIError) {
+func shouldBypassChannelAffinitySkipRetry(openaiErr *types.NewAPIError) bool {
+	if openaiErr == nil {
+		return false
+	}
+	if types.IsChannelError(openaiErr) {
+		return true
+	}
+	switch openaiErr.GetErrorCode() {
+	case types.ErrorCodeDoRequestFailed,
+		types.ErrorCodeChannelResponseTimeExceeded,
+		types.ErrorCodeEmptyResponse,
+		types.ErrorCodeBadResponse,
+		types.ErrorCodeReadResponseBodyFailed,
+		types.ErrorCodeBadResponseBody:
+		return true
+	}
+	return openaiErr.StatusCode >= http.StatusInternalServerError
+}
+
+func processChannelError(c *gin.Context, relayInfo *relaycommon.RelayInfo, channelError types.ChannelError, err *types.NewAPIError, recordLog bool) {
 	logger.LogError(c, fmt.Sprintf("channel error (channel #%d, status code: %d): %s", channelError.ChannelId, err.StatusCode, common.LocalLogPreview(err.Error())))
 	// 不要使用context获取渠道信息，异步处理时可能会出现渠道信息不一致的情况
 	// do not use context to get channel info, there may be inconsistent channel info when processing asynchronously
@@ -363,41 +424,126 @@ func processChannelError(c *gin.Context, channelError types.ChannelError, err *t
 		})
 	}
 
-	if constant.ErrorLogEnabled && types.IsRecordErrorLog(err) {
-		// 保存错误日志到mysql中
-		userId := c.GetInt("id")
-		tokenName := c.GetString("token_name")
-		modelName := c.GetString("original_model")
-		tokenId := c.GetInt("token_id")
-		userGroup := c.GetString("group")
-		channelId := c.GetInt("channel_id")
-		other := make(map[string]interface{})
-		if c.Request != nil && c.Request.URL != nil {
-			other["request_path"] = c.Request.URL.Path
-		}
-		other["error_type"] = err.GetErrorType()
-		other["error_code"] = err.GetErrorCode()
-		other["status_code"] = err.StatusCode
-		other["channel_id"] = channelId
-		other["channel_name"] = c.GetString("channel_name")
-		other["channel_type"] = c.GetInt("channel_type")
-		adminInfo := make(map[string]interface{})
-		adminInfo["use_channel"] = c.GetStringSlice("use_channel")
-		isMultiKey := common.GetContextKeyBool(c, constant.ContextKeyChannelIsMultiKey)
-		if isMultiKey {
-			adminInfo["is_multi_key"] = true
-			adminInfo["multi_key_index"] = common.GetContextKeyInt(c, constant.ContextKeyChannelMultiKeyIndex)
-		}
-		service.AppendChannelAffinityAdminInfo(c, adminInfo)
-		other["admin_info"] = adminInfo
-		startTime := common.GetContextKeyTime(c, constant.ContextKeyRequestStartTime)
-		if startTime.IsZero() {
-			startTime = time.Now()
-		}
-		useTimeSeconds := int(time.Since(startTime).Seconds())
-		model.RecordErrorLog(c, userId, channelId, modelName, tokenName, err.MaskSensitiveErrorWithStatusCode(), tokenId, useTimeSeconds, common.GetContextKeyBool(c, constant.ContextKeyIsStream), userGroup, other)
+	if recordLog {
+		recordRelayErrorLogOnce(c, relayInfo, err)
+	} else {
+		recordRelayErrorLog(c, relayInfo, err)
 	}
 
+}
+
+const relayErrorLogRecordedKey = "relay_error_log_recorded"
+
+func recordRelayErrorLogOnce(c *gin.Context, relayInfo *relaycommon.RelayInfo, err *types.NewAPIError) {
+	if c == nil || err == nil || !types.IsRecordErrorLog(err) {
+		return
+	}
+	if c.GetBool(relayErrorLogRecordedKey) {
+		return
+	}
+	c.Set(relayErrorLogRecordedKey, true)
+
+	recordRelayErrorLog(c, relayInfo, err)
+}
+
+func recordRelayErrorLog(c *gin.Context, relayInfo *relaycommon.RelayInfo, err *types.NewAPIError) {
+	if c == nil || err == nil || !types.IsRecordErrorLog(err) {
+		return
+	}
+
+	userId := c.GetInt("id")
+	tokenName := c.GetString("token_name")
+	modelName := c.GetString("original_model")
+	tokenId := c.GetInt("token_id")
+	userGroup := c.GetString("group")
+	channelId := c.GetInt("channel_id")
+	isStream := common.GetContextKeyBool(c, constant.ContextKeyIsStream)
+
+	if relayInfo != nil {
+		if userId == 0 {
+			userId = relayInfo.UserId
+		}
+		if modelName == "" {
+			modelName = relayInfo.OriginModelName
+		}
+		if tokenId == 0 {
+			tokenId = relayInfo.TokenId
+		}
+		if userGroup == "" {
+			userGroup = relayInfo.UsingGroup
+		}
+		if channelId == 0 && relayInfo.ChannelMeta != nil {
+			channelId = relayInfo.ChannelId
+		}
+		isStream = isStream || relayInfo.IsStream
+	}
+
+	other := make(map[string]interface{})
+	if c.Request != nil && c.Request.URL != nil {
+		other["request_path"] = c.Request.URL.Path
+	}
+	if relayInfo != nil {
+		if other["request_path"] == nil && relayInfo.RequestURLPath != "" {
+			other["request_path"] = relayInfo.RequestURLPath
+		}
+		other["retry_index"] = relayInfo.RetryIndex
+		other["send_response_count"] = relayInfo.SendResponseCount
+		other["received_response_count"] = relayInfo.ReceivedResponseCount
+		if relayInfo.FinalPreConsumedQuota != 0 {
+			other["final_pre_consumed_quota"] = relayInfo.FinalPreConsumedQuota
+		}
+		if relayInfo.IsModelMapped {
+			other["is_model_mapped"] = true
+			other["upstream_model_name"] = relayInfo.UpstreamModelName
+		}
+		if relayInfo.StreamStatus != nil {
+			streamInfo := map[string]interface{}{
+				"status":     "error",
+				"end_reason": string(relayInfo.StreamStatus.EndReason),
+			}
+			if relayInfo.StreamStatus.EndError != nil {
+				streamInfo["end_error"] = relayInfo.StreamStatus.EndError.Error()
+			}
+			if relayInfo.StreamStatus.TotalErrorCount() > 0 {
+				streamInfo["error_count"] = relayInfo.StreamStatus.TotalErrorCount()
+			}
+			other["stream_status"] = streamInfo
+		}
+	}
+	if common.GetContextKeyBool(c, constant.ContextKeyIsModelMapped) {
+		other["is_model_mapped"] = true
+		other["upstream_model_name"] = common.GetContextKeyString(c, constant.ContextKeyUpstreamModel)
+	}
+
+	other["error_type"] = err.GetErrorType()
+	other["error_code"] = err.GetErrorCode()
+	other["status_code"] = err.StatusCode
+	other["channel_id"] = channelId
+	other["channel_name"] = c.GetString("channel_name")
+	other["channel_type"] = c.GetInt("channel_type")
+
+	adminInfo := make(map[string]interface{})
+	adminInfo["use_channel"] = c.GetStringSlice("use_channel")
+	if common.GetContextKeyBool(c, constant.ContextKeyChannelIsMultiKey) {
+		adminInfo["is_multi_key"] = true
+		adminInfo["multi_key_index"] = common.GetContextKeyInt(c, constant.ContextKeyChannelMultiKeyIndex)
+	}
+	service.AppendChannelAffinityAdminInfo(c, adminInfo)
+	other["admin_info"] = adminInfo
+
+	startTime := common.GetContextKeyTime(c, constant.ContextKeyRequestStartTime)
+	if startTime.IsZero() && relayInfo != nil {
+		startTime = relayInfo.StartTime
+	}
+	if startTime.IsZero() {
+		startTime = time.Now()
+	}
+	useTimeSeconds := int(time.Since(startTime).Seconds())
+	if useTimeSeconds < 0 {
+		useTimeSeconds = 0
+	}
+
+	model.RecordErrorLog(c, userId, channelId, modelName, tokenName, err.MaskSensitiveErrorWithStatusCode(), tokenId, useTimeSeconds, isStream, userGroup, other)
 }
 
 func RelayMidjourney(c *gin.Context) {
@@ -551,14 +697,15 @@ func RelayTask(c *gin.Context) {
 			break
 		}
 
+		willRetry := shouldRetryTaskRelay(c, channel.Id, taskErr, common.RetryTimes-retryParam.GetRetry())
 		if !taskErr.LocalError {
-			processChannelError(c,
+			processChannelError(c, relayInfo,
 				*types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey,
 					common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()),
-				types.NewOpenAIError(taskErr.Error, types.ErrorCodeBadResponseStatusCode, taskErr.StatusCode))
+				types.NewOpenAIError(taskErr.Error, types.ErrorCodeBadResponseStatusCode, taskErr.StatusCode), !willRetry)
 		}
 
-		if !shouldRetryTaskRelay(c, channel.Id, taskErr, common.RetryTimes-retryParam.GetRetry()) {
+		if !willRetry {
 			break
 		}
 	}

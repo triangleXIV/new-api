@@ -1,11 +1,19 @@
 package channel
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -31,6 +39,16 @@ func TestProcessHeaderOverride_ChannelTestSkipsPassthroughRules(t *testing.T) {
 	headers, err := processHeaderOverride(info, ctx)
 	require.NoError(t, err)
 	require.Empty(t, headers)
+}
+
+func TestUpstreamAttemptTimeout_ImageRelayUsesFixedThreeMinuteTimeout(t *testing.T) {
+	info := &relaycommon.RelayInfo{
+		RelayMode:   relayconstant.RelayModeImagesEdits,
+		UsingGroup:  "vip",
+		ChannelMeta: &relaycommon.ChannelMeta{},
+	}
+
+	require.Equal(t, 3*time.Minute, upstreamAttemptTimeout(info))
 }
 
 func TestProcessHeaderOverride_ChannelTestSkipsClientHeaderPlaceholder(t *testing.T) {
@@ -190,4 +208,202 @@ func TestProcessHeaderOverride_PassHeadersTemplateSetsRuntimeHeaders(t *testing.
 	require.Equal(t, "Codex CLI", upstreamReq.Header.Get("Originator"))
 	require.Equal(t, "sess-123", upstreamReq.Header.Get("Session_id"))
 	require.Empty(t, upstreamReq.Header.Get("X-Codex-Beta-Features"))
+}
+
+func TestDoRequest_StreamVIPResponseHeaderTimeoutReturnsRetryableError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	oldVIPTimeout := relaycommon.VIPFirstResponseTimeout
+	relaycommon.VIPFirstResponseTimeout = time.Second
+	t.Cleanup(func() {
+		relaycommon.VIPFirstResponseTimeout = oldVIPTimeout
+	})
+
+	service.InitHttpClient()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(1500 * time.Millisecond)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: {\"ok\":true}\n\n"))
+	}))
+	defer server.Close()
+
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"stream":true}`))
+
+	req, err := http.NewRequest(http.MethodPost, server.URL, strings.NewReader(`{"stream":true}`))
+	require.NoError(t, err)
+
+	info := &relaycommon.RelayInfo{
+		IsStream:    true,
+		UsingGroup:  "vip",
+		ChannelMeta: &relaycommon.ChannelMeta{},
+	}
+
+	resp, reqErr := DoRequest(ctx, req, info)
+	require.Nil(t, resp)
+	require.Error(t, reqErr)
+
+	var newAPIError *types.NewAPIError
+	require.True(t, errors.As(reqErr, &newAPIError))
+	require.Equal(t, types.ErrorCodeChannelResponseTimeExceeded, newAPIError.GetErrorCode())
+	require.Equal(t, http.StatusServiceUnavailable, newAPIError.StatusCode)
+	require.Contains(t, newAPIError.Error(), "upstream first response timeout after 1s")
+}
+
+func TestDoRequest_ClientGoneSkipsRetryBeforeUpstreamCall(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	service.InitHttpClient()
+
+	var called atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	requestContext, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"stream":true}`)).WithContext(requestContext)
+
+	req, err := http.NewRequestWithContext(requestContext, http.MethodPost, server.URL, strings.NewReader(`{"stream":true}`))
+	require.NoError(t, err)
+
+	info := &relaycommon.RelayInfo{
+		IsStream:    true,
+		ChannelMeta: &relaycommon.ChannelMeta{},
+	}
+
+	resp, reqErr := DoRequest(ctx, req, info)
+	require.Nil(t, resp)
+	require.Error(t, reqErr)
+	require.False(t, called.Load(), "upstream server should not be called after client cancellation")
+
+	var newAPIError *types.NewAPIError
+	require.True(t, errors.As(reqErr, &newAPIError))
+	require.Equal(t, types.ErrorCodeClientClosedRequest, newAPIError.GetErrorCode())
+	require.Equal(t, 499, newAPIError.StatusCode)
+	require.True(t, types.IsSkipRetryError(newAPIError))
+}
+
+func TestDoRequest_ClientGoneSkipsRetryWhenUpstreamFailsBeforeFirstResponse(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	service.InitHttpClient()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+		hijacker, ok := w.(http.Hijacker)
+		require.True(t, ok)
+		conn, _, err := hijacker.Hijack()
+		require.NoError(t, err)
+		_ = conn.Close()
+	}))
+	defer server.Close()
+
+	requestContext, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"stream":true}`)).WithContext(requestContext)
+
+	info := &relaycommon.RelayInfo{
+		IsStream:          true,
+		StartTime:         time.Now(),
+		FirstResponseTime: time.Now().Add(-time.Second),
+		ChannelMeta:       &relaycommon.ChannelMeta{},
+	}
+	req, err := http.NewRequestWithContext(upstreamRequestContext(ctx, info), http.MethodPost, server.URL, strings.NewReader(`{"stream":true}`))
+	require.NoError(t, err)
+
+	type result struct {
+		resp *http.Response
+		err  error
+	}
+	resultCh := make(chan result, 1)
+	go func() {
+		resp, reqErr := DoRequest(ctx, req, info)
+		resultCh <- result{resp: resp, err: reqErr}
+	}()
+
+	<-started
+	cancel()
+	close(release)
+
+	select {
+	case res := <-resultCh:
+		require.Nil(t, res.resp)
+		require.Error(t, res.err)
+		var newAPIError *types.NewAPIError
+		require.True(t, errors.As(res.err, &newAPIError))
+		require.Equal(t, types.ErrorCodeClientClosedRequest, newAPIError.GetErrorCode())
+		require.Equal(t, 499, newAPIError.StatusCode)
+		require.True(t, types.IsSkipRetryError(newAPIError))
+	case <-time.After(3 * time.Second):
+		t.Fatal("DoRequest did not return after upstream connection closed")
+	}
+}
+
+func TestDoRequest_StreamUpstreamRequestNotCanceledByClientAfterStart(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	service.InitHttpClient()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: {\"ok\":true}\n\n"))
+	}))
+	defer server.Close()
+
+	requestContext, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"stream":true}`)).WithContext(requestContext)
+
+	info := &relaycommon.RelayInfo{
+		IsStream:    true,
+		ChannelMeta: &relaycommon.ChannelMeta{},
+	}
+	req, err := http.NewRequestWithContext(upstreamRequestContext(ctx, info), http.MethodPost, server.URL, strings.NewReader(`{"stream":true}`))
+	require.NoError(t, err)
+
+	type result struct {
+		resp *http.Response
+		err  error
+	}
+	resultCh := make(chan result, 1)
+	go func() {
+		resp, reqErr := DoRequest(ctx, req, info)
+		resultCh <- result{resp: resp, err: reqErr}
+	}()
+
+	<-started
+	cancel()
+	close(release)
+
+	select {
+	case res := <-resultCh:
+		require.NoError(t, res.err)
+		require.NotNil(t, res.resp)
+		_ = res.resp.Body.Close()
+	case <-time.After(3 * time.Second):
+		t.Fatal("DoRequest did not return after upstream responded")
+	}
 }

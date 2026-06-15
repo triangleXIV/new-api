@@ -1,10 +1,12 @@
 package claude
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -373,11 +375,52 @@ func RequestOpenAI2ClaudeMessage(c *gin.Context, textRequest dto.GeneralOpenAIRe
 				claudeMediaMessages := make([]dto.ClaudeMediaMessage, 0)
 				for _, mediaMessage := range message.ParseContent() {
 					switch mediaMessage.Type {
-					case "text":
+					case dto.ContentTypeText:
 						if mediaMessage.Text != "" {
 							claudeMediaMessages = append(claudeMediaMessages, dto.ClaudeMediaMessage{
 								Type: "text",
 								Text: common.GetPointer[string](mediaMessage.Text),
+							})
+						}
+					case dto.ContentTypeFile:
+						file := mediaMessage.GetFile()
+						if file == nil || strings.TrimSpace(file.FileData) == "" {
+							continue
+						}
+						ext := strings.TrimPrefix(filepath.Ext(file.FileName), ".")
+						mimeType := service.GetMimeTypeByExtension(ext)
+						switch {
+						case mimeType == "application/pdf":
+							claudeMediaMessages = append(claudeMediaMessages, dto.ClaudeMediaMessage{
+								Type: "document",
+								Source: &dto.ClaudeMessageSource{
+									Type:      "base64",
+									MediaType: mimeType,
+									Data:      file.FileData,
+								},
+							})
+						case strings.HasPrefix(mimeType, "text/"):
+							textBytes, err := base64.StdEncoding.DecodeString(file.FileData)
+							if err != nil {
+								return nil, fmt.Errorf("decode text file data failed: %s", err.Error())
+							}
+							claudeMediaMessages = append(claudeMediaMessages, dto.ClaudeMediaMessage{
+								Type: "text",
+								Text: common.GetPointer[string](string(textBytes)),
+							})
+						case strings.HasPrefix(mimeType, "image/"):
+							source := types.NewFileSourceFromData(file.FileData, mimeType)
+							base64Data, resolvedMimeType, err := service.GetBase64Data(c, source, "formatting image file for Claude")
+							if err != nil {
+								return nil, fmt.Errorf("get file data failed: %s", err.Error())
+							}
+							claudeMediaMessages = append(claudeMediaMessages, dto.ClaudeMediaMessage{
+								Type: "image",
+								Source: &dto.ClaudeMessageSource{
+									Type:      "base64",
+									MediaType: resolvedMimeType,
+									Data:      base64Data,
+								},
 							})
 						}
 					default:
@@ -591,6 +634,12 @@ type ClaudeResponseInfo struct {
 	Done         bool
 }
 
+type preparedClaudeStreamChunk struct {
+	claudeResponse *dto.ClaudeResponse
+	data           string
+	openAIResponse *dto.ChatCompletionsStreamResponse
+}
+
 func cacheCreationTokensForOpenAIUsage(usage *dto.Usage) int {
 	if usage == nil {
 		return 0
@@ -784,21 +833,52 @@ func FormatClaudeResponseInfo(claudeResponse *dto.ClaudeResponse, oaiResponse *d
 	return true
 }
 
-func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo, data string) *types.NewAPIError {
+func hasMeaningfulClaudeStreamChunk(claudeResponse *dto.ClaudeResponse) bool {
+	if claudeResponse == nil {
+		return false
+	}
+
+	switch claudeResponse.Type {
+	case "content_block_start":
+		if claudeResponse.ContentBlock == nil {
+			return false
+		}
+		if claudeResponse.ContentBlock.Type == "tool_use" {
+			return true
+		}
+		return claudeResponse.ContentBlock.GetText() != "" ||
+			(claudeResponse.ContentBlock.Thinking != nil && *claudeResponse.ContentBlock.Thinking != "")
+	case "content_block_delta":
+		if claudeResponse.Delta == nil {
+			return false
+		}
+		return claudeResponse.Delta.GetText() != "" ||
+			(claudeResponse.Delta.Thinking != nil && *claudeResponse.Delta.Thinking != "") ||
+			(claudeResponse.Delta.PartialJson != nil && *claudeResponse.Delta.PartialJson != "")
+	default:
+		return false
+	}
+}
+
+func prepareClaudeStreamChunk(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo, data string) (*preparedClaudeStreamChunk, *types.NewAPIError) {
 	var claudeResponse dto.ClaudeResponse
 	err := common.UnmarshalJsonStr(data, &claudeResponse)
 	if err != nil {
 		common.SysLog("error unmarshalling stream response: " + err.Error())
-		return types.NewError(err, types.ErrorCodeBadResponseBody)
+		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 	}
 	if claudeError := claudeResponse.GetClaudeError(); claudeError != nil && claudeError.Type != "" {
-		return types.WithClaudeError(*claudeError, http.StatusInternalServerError)
+		return nil, types.WithClaudeError(*claudeError, http.StatusInternalServerError)
 	}
 	if claudeResponse.StopReason != "" {
 		maybeMarkClaudeRefusal(c, claudeResponse.StopReason)
 	}
 	if claudeResponse.Delta != nil && claudeResponse.Delta.StopReason != nil {
 		maybeMarkClaudeRefusal(c, *claudeResponse.Delta.StopReason)
+	}
+	chunk := &preparedClaudeStreamChunk{
+		claudeResponse: &claudeResponse,
+		data:           data,
 	}
 	if info.RelayFormat == types.RelayFormatClaude {
 		FormatClaudeResponseInfo(&claudeResponse, nil, claudeInfo)
@@ -812,22 +892,41 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 			// 确保 message_delta 的 usage 包含完整的 input_tokens 和 cache 相关字段
 			// 解决 AWS Bedrock 等上游返回的 message_delta 缺少这些字段的问题
 			if !shouldSkipClaudeMessageDeltaUsagePatch(info) {
-				data = patchClaudeMessageDeltaUsageData(data, buildMessageDeltaPatchUsage(&claudeResponse, claudeInfo))
+				chunk.data = patchClaudeMessageDeltaUsageData(data, buildMessageDeltaPatchUsage(&claudeResponse, claudeInfo))
 			}
 		}
-		helper.ClaudeChunkData(c, claudeResponse, data)
 	} else if info.RelayFormat == types.RelayFormatOpenAI {
 		response := StreamResponseClaude2OpenAI(&claudeResponse)
 
 		if !FormatClaudeResponseInfo(&claudeResponse, response, claudeInfo) {
-			return nil
+			return nil, nil
 		}
+		chunk.openAIResponse = response
+	}
+	return chunk, nil
+}
 
-		err = helper.ObjectData(c, response)
-		if err != nil {
+func emitPreparedClaudeStreamChunk(c *gin.Context, info *relaycommon.RelayInfo, chunk *preparedClaudeStreamChunk) {
+	if chunk == nil || info == nil {
+		return
+	}
+	if info.RelayFormat == types.RelayFormatClaude {
+		helper.ClaudeChunkData(c, *chunk.claudeResponse, chunk.data)
+		return
+	}
+	if info.RelayFormat == types.RelayFormatOpenAI && chunk.openAIResponse != nil {
+		if err := helper.ObjectData(c, chunk.openAIResponse); err != nil {
 			logger.LogError(c, "send_stream_response_failed: "+err.Error())
 		}
 	}
+}
+
+func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo, data string) *types.NewAPIError {
+	chunk, err := prepareClaudeStreamChunk(c, info, claudeInfo, data)
+	if err != nil {
+		return err
+	}
+	emitPreparedClaudeStreamChunk(c, info, chunk)
 	return nil
 }
 
@@ -878,14 +977,45 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 		Usage:        &dto.Usage{},
 	}
 	var err *types.NewAPIError
+	var pendingChunks []*preparedClaudeStreamChunk
+	var hasMeaningfulOutput bool
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
-		err = HandleStreamResponseData(c, info, claudeInfo, data)
+		var chunk *preparedClaudeStreamChunk
+		chunk, err = prepareClaudeStreamChunk(c, info, claudeInfo, data)
 		if err != nil {
 			sr.Stop(err)
+			return
 		}
+		if chunk == nil {
+			return
+		}
+
+		chunkHasMeaningfulOutput := hasMeaningfulClaudeStreamChunk(chunk.claudeResponse)
+		if hasMeaningfulOutput || chunkHasMeaningfulOutput {
+			if !hasMeaningfulOutput {
+				for _, pendingChunk := range pendingChunks {
+					emitPreparedClaudeStreamChunk(c, info, pendingChunk)
+				}
+				pendingChunks = nil
+				hasMeaningfulOutput = true
+			}
+			emitPreparedClaudeStreamChunk(c, info, chunk)
+			return
+		}
+		pendingChunks = append(pendingChunks, chunk)
 	})
 	if err != nil {
 		return nil, err
+	}
+	if timeoutErr := helper.BuildStreamTimeoutRetryError(info); timeoutErr != nil {
+		return nil, timeoutErr
+	}
+	if !hasMeaningfulOutput && claudeInfo.Usage != nil && claudeInfo.Usage.CompletionTokens == 0 && claudeInfo.ResponseText.Len() == 0 {
+		return nil, types.NewOpenAIError(
+			fmt.Errorf("upstream stream finished without any content"),
+			types.ErrorCodeEmptyResponse,
+			http.StatusServiceUnavailable,
+		)
 	}
 
 	HandleStreamFinalResponse(c, info, claudeInfo)

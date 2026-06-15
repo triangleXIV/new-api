@@ -182,6 +182,7 @@ var CohereSafetySetting string
 const (
 	RequestIdKey         = "X-Oneapi-Request-Id"
 	UpstreamRequestIdKey = "X-Upstream-Request-Id"
+	UpstreamModelHeader  = "X-Oneapi-Upstream-Model"
 )
 
 const (

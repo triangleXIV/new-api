@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	appconstant "github.com/QuantumNous/new-api/constant"
@@ -80,6 +79,16 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 	} else {
 		convertedRequest, err := adaptor.ConvertOpenAIResponsesRequest(c, info, *request)
 		if err != nil {
+			if responsesToChatFallbackAllowed(info) {
+				logger.LogInfo(c, fmt.Sprintf("responses compatibility: converting /v1/responses to /v1/chat/completions for model %s on channel #%d after convert error: %s", info.OriginModelName, info.ChannelId, err.Error()))
+				usage, fallbackErr := responsesViaChatCompletions(c, info, adaptor, request)
+				if fallbackErr != nil {
+					logger.LogError(c, fmt.Sprintf("responses compatibility chat fallback failed for model %s on channel #%d: %s", info.OriginModelName, info.ChannelId, fallbackErr.ErrorWithStatusCode()))
+					return fallbackErr
+				}
+				postResponsesQuota(c, info, usage)
+				return nil
+			}
 			return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 		}
 		relaycommon.AppendRequestConversionFromRequest(info, convertedRequest)
@@ -123,9 +132,21 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 
 	if resp != nil {
 		httpResp = resp.(*http.Response)
+		relaycommon.ApplyResponseTraceHeaders(c, info)
 
 		if httpResp.StatusCode != http.StatusOK {
 			newAPIError = service.RelayErrorHandler(c.Request.Context(), httpResp, false)
+			if shouldFallbackResponsesHTTPError(info, newAPIError) {
+				logger.LogInfo(c, fmt.Sprintf("responses compatibility: upstream does not support /v1/responses for model %s on channel #%d; retrying same channel via /v1/chat/completions", info.OriginModelName, info.ChannelId))
+				usage, fallbackErr := responsesViaChatCompletions(c, info, adaptor, request)
+				if fallbackErr != nil {
+					logger.LogError(c, fmt.Sprintf("responses compatibility chat fallback failed for model %s on channel #%d: %s", info.OriginModelName, info.ChannelId, fallbackErr.ErrorWithStatusCode()))
+					service.ResetStatusCode(fallbackErr, statusCodeMappingStr)
+					return fallbackErr
+				}
+				postResponsesQuota(c, info, usage)
+				return nil
+			}
 			// reset status code 重置状态码
 			service.ResetStatusCode(newAPIError, statusCodeMappingStr)
 			return newAPIError
@@ -157,10 +178,6 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 		return nil
 	}
 
-	if strings.HasPrefix(info.OriginModelName, "gpt-4o-audio") {
-		service.PostAudioConsumeQuota(c, info, usageDto, "")
-	} else {
-		service.PostTextConsumeQuota(c, info, usageDto, nil)
-	}
+	postResponsesQuota(c, info, usageDto)
 	return nil
 }

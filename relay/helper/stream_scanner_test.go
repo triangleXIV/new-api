@@ -562,6 +562,57 @@ func TestStreamScannerHandler_StreamStatus_Timeout(t *testing.T) {
 	assert.False(t, info.StreamStatus.IsNormalEnd())
 }
 
+func TestStreamScannerHandler_FirstResponseTimeoutIgnoresKeepAliveLines(t *testing.T) {
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+	oldVIPTimeout := relaycommon.VIPFirstResponseTimeout
+	relaycommon.VIPFirstResponseTimeout = time.Second
+	t.Cleanup(func() { relaycommon.VIPFirstResponseTimeout = oldVIPTimeout })
+
+	pr, pw := io.Pipe()
+	go func() {
+		ticker := time.NewTicker(200 * time.Millisecond)
+		defer ticker.Stop()
+		defer pw.Close()
+		for i := 0; i < 20; i++ {
+			<-ticker.C
+			fmt.Fprint(pw, ": keepalive\n")
+		}
+	}()
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+	start := time.Now()
+	info := &relaycommon.RelayInfo{
+		StartTime:         start,
+		FirstResponseTime: start.Add(-time.Second),
+		DisablePing:       true,
+		UsingGroup:        "vip",
+		ChannelMeta:       &relaycommon.ChannelMeta{},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		StreamScannerHandler(c, &http.Response{Body: pr}, info, func(data string, sr *StreamResult) {})
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for first response timeout")
+	}
+
+	require.NotNil(t, info.StreamStatus)
+	assert.Equal(t, relaycommon.StreamEndReasonTimeout, info.StreamStatus.EndReason)
+	assert.Equal(t, 0, info.ReceivedResponseCount)
+	assert.False(t, info.HasSendResponse())
+	assert.WithinDuration(t, start, info.StartTime, time.Millisecond)
+}
+
 func TestStreamScannerHandler_StreamStatus_SoftErrors(t *testing.T) {
 	t.Parallel()
 

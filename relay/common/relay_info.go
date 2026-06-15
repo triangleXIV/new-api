@@ -28,6 +28,14 @@ type ThinkingContentInfo struct {
 }
 
 const (
+	DefaultFirstResponseTimeout  = 30 * time.Second
+	ExtendedFirstResponseTimeout = 3 * time.Minute
+	PublicFirstResponseTimeout   = 3 * time.Minute
+)
+
+var VIPFirstResponseTimeout = DefaultFirstResponseTimeout
+
+const (
 	LastMessageTypeNone     = "none"
 	LastMessageTypeText     = "text"
 	LastMessageTypeTools    = "tools"
@@ -664,6 +672,39 @@ func (info *RelayInfo) SetFirstResponseTime() {
 
 func (info *RelayInfo) HasSendResponse() bool {
 	return info.FirstResponseTime.After(info.StartTime)
+}
+
+func (info *RelayInfo) ResetStreamAttemptState() {
+	if info == nil || !info.IsStream {
+		return
+	}
+	info.FirstResponseTime = info.StartTime.Add(-time.Second)
+	info.isFirstResponse = true
+	info.SendResponseCount = 0
+	info.ReceivedResponseCount = 0
+	info.StreamStatus = NewStreamStatus()
+}
+
+func (info *RelayInfo) GetFirstResponseTimeout() time.Duration {
+	if info == nil {
+		return 0
+	}
+
+	// Group-specific timeouts
+	groupName := strings.TrimSpace(strings.ToLower(info.UsingGroup))
+	switch groupName {
+	case "vip":
+		if VIPFirstResponseTimeout <= 0 {
+			return 0
+		}
+		return VIPFirstResponseTimeout
+	case "default", "anthropic", "openai":
+		return ExtendedFirstResponseTimeout
+	case "公益", "public", "gongyi":
+		return PublicFirstResponseTimeout
+	default:
+		return DefaultFirstResponseTimeout
+	}
 }
 
 type TaskRelayInfo struct {

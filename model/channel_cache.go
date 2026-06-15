@@ -94,10 +94,38 @@ func SyncChannelCache(frequency int) {
 	}
 }
 
-func GetRandomSatisfiedChannel(group string, model string, retry int) (*Channel, error) {
+func buildExcludedChannelSet(excludedChannelIds []int) map[int]struct{} {
+	if len(excludedChannelIds) == 0 {
+		return nil
+	}
+	excluded := make(map[int]struct{}, len(excludedChannelIds))
+	for _, channelId := range excludedChannelIds {
+		excluded[channelId] = struct{}{}
+	}
+	return excluded
+}
+
+func buildSortedPriorities(channels []int) ([]int, error) {
+	uniquePriorities := make(map[int]struct{})
+	for _, channelId := range channels {
+		channel, ok := channelsIDM[channelId]
+		if !ok {
+			return nil, fmt.Errorf("数据库一致性错误，渠道# %d 不存在，请联系管理员修复", channelId)
+		}
+		uniquePriorities[int(channel.GetPriority())] = struct{}{}
+	}
+	sortedUniquePriorities := make([]int, 0, len(uniquePriorities))
+	for priority := range uniquePriorities {
+		sortedUniquePriorities = append(sortedUniquePriorities, priority)
+	}
+	sort.Sort(sort.Reverse(sort.IntSlice(sortedUniquePriorities)))
+	return sortedUniquePriorities, nil
+}
+
+func GetRandomSatisfiedChannel(group string, model string, retry int, excludedChannelIds []int) (*Channel, error) {
 	// if memory cache is disabled, get channel directly from database
 	if !common.MemoryCacheEnabled {
-		return GetChannel(group, model, retry)
+		return GetChannel(group, model, retry, excludedChannelIds)
 	}
 
 	channelSyncLock.RLock()
@@ -116,48 +144,57 @@ func GetRandomSatisfiedChannel(group string, model string, retry int) (*Channel,
 		return nil, nil
 	}
 
-	if len(channels) == 1 {
-		if channel, ok := channelsIDM[channels[0]]; ok {
-			return channel, nil
+	excluded := buildExcludedChannelSet(excludedChannelIds)
+	sortedUniquePriorities, err := buildSortedPriorities(channels)
+	if err != nil {
+		return nil, err
+	}
+
+	targetPriority := int64(0)
+	foundPriority := false
+	for _, priority := range sortedUniquePriorities {
+		for _, channelId := range channels {
+			channel := channelsIDM[channelId]
+			if channel.GetPriority() != int64(priority) {
+				continue
+			}
+			if _, skip := excluded[channelId]; skip {
+				continue
+			}
+			targetPriority = int64(priority)
+			foundPriority = true
+			break
 		}
-		return nil, fmt.Errorf("数据库一致性错误，渠道# %d 不存在，请联系管理员修复", channels[0])
-	}
-
-	uniquePriorities := make(map[int]bool)
-	for _, channelId := range channels {
-		if channel, ok := channelsIDM[channelId]; ok {
-			uniquePriorities[int(channel.GetPriority())] = true
-		} else {
-			return nil, fmt.Errorf("数据库一致性错误，渠道# %d 不存在，请联系管理员修复", channelId)
+		if foundPriority {
+			break
 		}
 	}
-	var sortedUniquePriorities []int
-	for priority := range uniquePriorities {
-		sortedUniquePriorities = append(sortedUniquePriorities, priority)
+	if !foundPriority {
+		return nil, nil
 	}
-	sort.Sort(sort.Reverse(sort.IntSlice(sortedUniquePriorities)))
 
-	if retry >= len(uniquePriorities) {
-		retry = len(uniquePriorities) - 1
-	}
-	targetPriority := int64(sortedUniquePriorities[retry])
-
-	// get the priority for the given retry number
-	var sumWeight = 0
 	var targetChannels []*Channel
 	for _, channelId := range channels {
-		if channel, ok := channelsIDM[channelId]; ok {
-			if channel.GetPriority() == targetPriority {
-				sumWeight += channel.GetWeight()
-				targetChannels = append(targetChannels, channel)
-			}
-		} else {
+		channel, ok := channelsIDM[channelId]
+		if !ok {
 			return nil, fmt.Errorf("数据库一致性错误，渠道# %d 不存在，请联系管理员修复", channelId)
 		}
+		if channel.GetPriority() != targetPriority {
+			continue
+		}
+		if _, skip := excluded[channelId]; skip {
+			continue
+		}
+		targetChannels = append(targetChannels, channel)
 	}
 
 	if len(targetChannels) == 0 {
-		return nil, errors.New(fmt.Sprintf("no channel found, group: %s, model: %s, priority: %d", group, model, targetPriority))
+		return nil, errors.New(fmt.Sprintf("no available channel found, group: %s, model: %s, priority: %d", group, model, targetPriority))
+	}
+
+	var sumWeight = 0
+	for _, channel := range targetChannels {
+		sumWeight += channel.GetWeight()
 	}
 
 	// smoothing factor and adjustment

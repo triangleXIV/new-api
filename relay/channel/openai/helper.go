@@ -115,6 +115,41 @@ func processCompletionsStreamResponse(streamResponse dto.CompletionsStreamRespon
 	}
 }
 
+func hasMeaningfulOpenAIStreamChunk(relayMode int, data string) bool {
+	if strings.TrimSpace(data) == "" {
+		return false
+	}
+
+	switch relayMode {
+	case relayconstant.RelayModeChatCompletions:
+		var streamResponse dto.ChatCompletionsStreamResponse
+		if err := common.Unmarshal(common.StringToByteSlice(data), &streamResponse); err != nil {
+			return true
+		}
+		for _, choice := range streamResponse.Choices {
+			if choice.Delta.GetContentString() != "" ||
+				choice.Delta.GetReasoningContent() != "" ||
+				len(choice.Delta.ToolCalls) > 0 {
+				return true
+			}
+		}
+		return false
+	case relayconstant.RelayModeCompletions:
+		var streamResponse dto.CompletionsStreamResponse
+		if err := common.Unmarshal(common.StringToByteSlice(data), &streamResponse); err != nil {
+			return true
+		}
+		for _, choice := range streamResponse.Choices {
+			if choice.Text != "" {
+				return true
+			}
+		}
+		return false
+	default:
+		return true
+	}
+}
+
 func handleLastResponse(lastStreamData string, responseId *string, createAt *int64,
 	systemFingerprint *string, model *string, usage **dto.Usage,
 	containStreamUsage *bool, info *relaycommon.RelayInfo,

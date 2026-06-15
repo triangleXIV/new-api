@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,6 +17,61 @@ import (
 
 	"github.com/gin-gonic/gin"
 )
+
+func isRetryableEmptyResponsesStream(hasMeaningfulOutput bool, usage *dto.Usage) bool {
+	if hasMeaningfulOutput {
+		return false
+	}
+	return usage == nil || usage.CompletionTokens == 0
+}
+
+func emptyResponsesStreamError(message string) *types.NewAPIError {
+	return types.NewOpenAIError(
+		errors.New(message),
+		types.ErrorCodeEmptyResponse,
+		http.StatusServiceUnavailable,
+	)
+}
+
+func hasMeaningfulResponsesStreamEvent(streamResponse dto.ResponsesStreamResponse) bool {
+	if streamResponse.Delta != "" {
+		return true
+	}
+	if streamResponse.Item != nil {
+		if streamResponse.Item.Type == dto.ResponsesOutputTypeImageGenerationCall {
+			return true
+		}
+		if streamResponse.Item.Type == "function_call" {
+			return true
+		}
+		if len(streamResponse.Item.Content) > 0 {
+			for _, content := range streamResponse.Item.Content {
+				if content.Text != "" {
+					return true
+				}
+			}
+		}
+	}
+	if streamResponse.Response != nil {
+		if streamResponse.Response.HasImageGenerationCall() {
+			return true
+		}
+		for _, output := range streamResponse.Response.Output {
+			if output.Type == dto.ResponsesOutputTypeImageGenerationCall {
+				return true
+			}
+			if output.Type == "function_call" {
+				return true
+			}
+			for _, content := range output.Content {
+				if content.Text != "" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
 
 func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	defer service.CloseResponseBodyGracefully(resp)
@@ -40,7 +96,7 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		c.Set("image_generation_call_size", responsesResponse.GetSize())
 	}
 
-	// 写入新的 response body
+	// Write through the original response body.
 	service.IOCopyBytesGracefully(c, resp, responseBody)
 
 	// compute usage
@@ -56,7 +112,7 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	if info == nil || info.ResponsesUsageInfo == nil || info.ResponsesUsageInfo.BuiltInTools == nil {
 		return &usage, nil
 	}
-	// 解析 Tools 用量
+	// Record built-in tool usage.
 	for _, tool := range responsesResponse.Tools {
 		buildToolinfo, ok := info.ResponsesUsageInfo.BuiltInTools[common.Interface2String(tool["type"])]
 		if !ok || buildToolinfo == nil {
@@ -78,17 +134,42 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 
 	var usage = &dto.Usage{}
 	var responseTextBuilder strings.Builder
+	var pendingEvents []struct {
+		streamResponse dto.ResponsesStreamResponse
+		data           string
+	}
+	var hasMeaningfulOutput bool
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 
-		// 检查当前数据是否包含 completed 状态和 usage 信息
+		// Parse the current SSE event and defer forwarding until meaningful output appears.
 		var streamResponse dto.ResponsesStreamResponse
 		if err := common.UnmarshalJsonStr(data, &streamResponse); err != nil {
 			logger.LogError(c, "failed to unmarshal stream response: "+err.Error())
 			sr.Error(err)
 			return
 		}
-		sendResponsesStreamData(c, streamResponse, data)
+		hasOutputThisEvent := hasMeaningfulResponsesStreamEvent(streamResponse)
+		if hasOutputThisEvent {
+			if !hasMeaningfulOutput {
+				for _, pending := range pendingEvents {
+					sendResponsesStreamData(c, pending.streamResponse, pending.data)
+				}
+				pendingEvents = nil
+				hasMeaningfulOutput = true
+			}
+			sendResponsesStreamData(c, streamResponse, data)
+		} else if !hasMeaningfulOutput {
+			pendingEvents = append(pendingEvents, struct {
+				streamResponse dto.ResponsesStreamResponse
+				data           string
+			}{
+				streamResponse: streamResponse,
+				data:           data,
+			})
+		} else {
+			sendResponsesStreamData(c, streamResponse, data)
+		}
 		switch streamResponse.Type {
 		case "response.completed":
 			if streamResponse.Response != nil {
@@ -113,10 +194,10 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 				}
 			}
 		case "response.output_text.delta":
-			// 处理输出文本
+			// Accumulate streamed output text for fallback usage estimation.
 			responseTextBuilder.WriteString(streamResponse.Delta)
 		case dto.ResponsesOutputTypeItemDone:
-			// 函数调用处理
+			// Count built-in tool calls from completed output items.
 			if streamResponse.Item != nil {
 				switch streamResponse.Item.Type {
 				case dto.BuildInCallWebSearchCall:
@@ -130,11 +211,15 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		}
 	})
 
+	if timeoutErr := helper.BuildStreamTimeoutRetryError(info); timeoutErr != nil {
+		return nil, timeoutErr
+	}
+
 	if usage.CompletionTokens == 0 {
-		// 计算输出文本的 token 数量
+		// Estimate completion tokens when upstream usage is missing.
 		tempStr := responseTextBuilder.String()
 		if len(tempStr) > 0 {
-			// 非正常结束，使用输出文本的 token 数量
+			// Count text tokens from accumulated deltas.
 			completionTokens := service.CountTextToken(tempStr, info.UpstreamModelName)
 			usage.CompletionTokens = completionTokens
 		}
@@ -145,6 +230,18 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	}
 
 	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+
+	if isRetryableEmptyResponsesStream(hasMeaningfulOutput, usage) {
+		if clientGoneErr := helper.BuildStreamClientGoneSkipRetryError(info); clientGoneErr != nil {
+			return nil, clientGoneErr
+		}
+		return nil, emptyResponsesStreamError("responses stream finished without usage or meaningful output")
+	}
+	if !hasMeaningfulOutput {
+		for _, pending := range pendingEvents {
+			sendResponsesStreamData(c, pending.streamResponse, pending.data)
+		}
+	}
 
 	return usage, nil
 }

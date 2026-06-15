@@ -63,6 +63,31 @@ func GetHttpClient() *http.Client {
 	return httpClient
 }
 
+func CloneHttpClientWithResponseHeaderTimeout(base *http.Client, timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		return base
+	}
+	if base == nil {
+		base = http.DefaultClient
+	}
+
+	cloned := *base
+	var transport *http.Transport
+	if existing, ok := base.Transport.(*http.Transport); ok && existing != nil {
+		transport = existing.Clone()
+	} else if defaultTransport, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = defaultTransport.Clone()
+	}
+	if transport == nil {
+		return &cloned
+	}
+	if transport.ResponseHeaderTimeout == 0 || timeout < transport.ResponseHeaderTimeout {
+		transport.ResponseHeaderTimeout = timeout
+	}
+	cloned.Transport = transport
+	return &cloned
+}
+
 // GetHttpClientWithProxy returns the default client or a proxy-enabled one when proxyURL is provided.
 func GetHttpClientWithProxy(proxyURL string) (*http.Client, error) {
 	if proxyURL == "" {

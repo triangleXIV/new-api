@@ -46,7 +46,6 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		return
 	}
 
-	// 无条件新建 StreamStatus
 	info.StreamStatus = relaycommon.NewStreamStatus()
 
 	// 确保响应体总是被关闭
@@ -57,11 +56,16 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	}()
 
 	streamingTimeout := time.Duration(constant.StreamingTimeout) * time.Second
+	firstResponseTimeout := info.GetFirstResponseTimeout()
+	initialTimeout := streamingTimeout
+	if firstResponseTimeout > 0 {
+		initialTimeout = firstResponseTimeout
+	}
 
 	var (
 		stopChan   = make(chan bool, 3) // 增加缓冲区避免阻塞
 		scanner    = NewStreamScanner(resp.Body)
-		ticker     = time.NewTicker(streamingTimeout)
+		ticker     = time.NewTicker(initialTimeout)
 		pingTicker *time.Ticker
 		writeMutex sync.Mutex     // Mutex to protect concurrent writes
 		wg         sync.WaitGroup // 用于等待所有 goroutine 退出
@@ -86,6 +90,13 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 
 	// 改进资源清理，确保所有 goroutine 正确退出
 	defer func() {
+		// Close the upstream body before waiting so scanner goroutines blocked in Scan()
+		// can exit when handlers stop early on terminal stream events.
+		if resp.Body != nil {
+			_ = resp.Body.Close()
+			resp.Body = nil
+		}
+
 		// 通知所有 goroutine 停止
 		common.SafeSendBool(stopChan, true)
 
@@ -231,8 +242,11 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			default:
 			}
 
-			ticker.Reset(streamingTimeout)
 			data := scanner.Text()
+			hasFirstResponse := info.HasSendResponse()
+			if hasFirstResponse || firstResponseTimeout <= 0 {
+				ticker.Reset(streamingTimeout)
+			}
 			logger.LogDebug(c, "stream scanner data: %s", data)
 
 			if len(data) < 6 {
@@ -247,7 +261,12 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 				continue
 			}
 			if !strings.HasPrefix(data, "[DONE]") {
-				info.SetFirstResponseTime()
+				if !hasFirstResponse {
+					info.SetFirstResponseTime()
+					if firstResponseTimeout > 0 {
+						ticker.Reset(streamingTimeout)
+					}
+				}
 				info.ReceivedResponseCount++
 
 				select {
@@ -265,7 +284,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		}
 
 		if err := scanner.Err(); err != nil {
-			if err != io.EOF {
+			if err != io.EOF && info.StreamStatus.EndReason == relaycommon.StreamEndReasonNone {
 				logger.LogError(c, "scanner error: "+err.Error())
 				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, err)
 			}
@@ -276,7 +295,11 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	// 主循环等待完成或超时
 	select {
 	case <-ticker.C:
-		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonTimeout, nil)
+		if firstResponseTimeout > 0 && !info.HasSendResponse() {
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonTimeout, fmt.Errorf("first response timeout after %s", firstResponseTimeout))
+		} else {
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonTimeout, nil)
+		}
 	case <-stopChan:
 		// EndReason already set by the goroutine that triggered stopChan
 	case <-c.Request.Context().Done():

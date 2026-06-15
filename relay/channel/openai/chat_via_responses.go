@@ -110,6 +110,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		sawToolCall bool
 		streamErr   *types.NewAPIError
 	)
+	var hasMeaningfulOutput bool
 
 	toolCallIndexByID := make(map[string]int)
 	toolCallNameByID := make(map[string]string)
@@ -320,15 +321,16 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 				}
 			}
 
-		//case "response.reasoning_text.delta":
-		//if !sendReasoningDelta(streamResp.Delta) {
-		//	sr.Stop(streamErr)
-		//	return
-		//}
+			//case "response.reasoning_text.delta":
+			//if !sendReasoningDelta(streamResp.Delta) {
+			//	sr.Stop(streamErr)
+			//	return
+			//}
 
-		//case "response.reasoning_text.done":
+			//case "response.reasoning_text.done":
 
 		case "response.reasoning_summary_text.delta":
+			hasMeaningfulOutput = true
 			if !sendReasoningSummaryDelta(streamResp.Delta) {
 				sr.Stop(streamErr)
 				return
@@ -339,25 +341,28 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 				needsReasoningSummarySeparator = true
 			}
 
-		//case "response.reasoning_summary_part.added", "response.reasoning_summary_part.done":
-		//	key := responsesStreamIndexKey(strings.TrimSpace(streamResp.ItemID), streamResp.SummaryIndex)
-		//	if key == "" || streamResp.Part == nil {
-		//		break
-		//	}
-		//	// Only handle summary text parts, ignore other part types.
-		//	if streamResp.Part.Type != "" && streamResp.Part.Type != "summary_text" {
-		//		break
-		//	}
-		//	prev := reasoningSummaryTextByKey[key]
-		//	next := streamResp.Part.Text
-		//	delta := stringDeltaFromPrefix(prev, next)
-		//	reasoningSummaryTextByKey[key] = next
-		//	if !sendReasoningSummaryDelta(delta) {
-		//		sr.Stop(streamErr)
-		//		return
-		//	}
+			//case "response.reasoning_summary_part.added", "response.reasoning_summary_part.done":
+			//	key := responsesStreamIndexKey(strings.TrimSpace(streamResp.ItemID), streamResp.SummaryIndex)
+			//	if key == "" || streamResp.Part == nil {
+			//		break
+			//	}
+			//	// Only handle summary text parts, ignore other part types.
+			//	if streamResp.Part.Type != "" && streamResp.Part.Type != "summary_text" {
+			//		break
+			//	}
+			//	prev := reasoningSummaryTextByKey[key]
+			//	next := streamResp.Part.Text
+			//	delta := stringDeltaFromPrefix(prev, next)
+			//	reasoningSummaryTextByKey[key] = next
+			//	if !sendReasoningSummaryDelta(delta) {
+			//		sr.Stop(streamErr)
+			//		return
+			//	}
 
 		case "response.output_text.delta":
+			if streamResp.Delta != "" {
+				hasMeaningfulOutput = true
+			}
 			if !sendStartIfNeeded() {
 				sr.Stop(streamErr)
 				return
@@ -394,6 +399,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			if streamResp.Item.Type != "function_call" {
 				break
 			}
+			hasMeaningfulOutput = true
 
 			itemID := strings.TrimSpace(streamResp.Item.ID)
 			callID := strings.TrimSpace(streamResp.Item.CallId)
@@ -434,6 +440,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			if callID == "" {
 				break
 			}
+			hasMeaningfulOutput = true
 			toolCallArgsByID[callID] += streamResp.Delta
 			if !sendToolCallDelta(callID, "", streamResp.Delta) {
 				sr.Stop(streamErr)
@@ -475,26 +482,6 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 				}
 			}
 
-			if !sendStartIfNeeded() {
-				sr.Stop(streamErr)
-				return
-			}
-			if !sentStop {
-				if info.RelayFormat == types.RelayFormatClaude && info.ClaudeConvertInfo != nil {
-					info.ClaudeConvertInfo.Usage = usage
-				}
-				finishReason := "stop"
-				if sawToolCall && outputText.Len() == 0 {
-					finishReason = "tool_calls"
-				}
-				stop := helper.GenerateStopResponse(responseId, createAt, model, finishReason)
-				if !sendChatChunk(stop) {
-					sr.Stop(streamErr)
-					return
-				}
-				sentStop = true
-			}
-
 		case "response.error", "response.failed":
 			if streamResp.Response != nil {
 				if oaiErr := streamResp.Response.GetOpenAIError(); oaiErr != nil && oaiErr.Type != "" {
@@ -513,6 +500,16 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 
 	if streamErr != nil {
 		return nil, streamErr
+	}
+	if timeoutErr := helper.BuildStreamTimeoutRetryError(info); timeoutErr != nil {
+		return nil, timeoutErr
+	}
+
+	if isRetryableEmptyResponsesStream(hasMeaningfulOutput, usage) {
+		if clientGoneErr := helper.BuildStreamClientGoneSkipRetryError(info); clientGoneErr != nil {
+			return nil, clientGoneErr
+		}
+		return nil, emptyResponsesStreamError("responses-to-chat stream finished without usage or meaningful output")
 	}
 
 	if usage.TotalTokens == 0 {

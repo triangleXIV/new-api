@@ -22,6 +22,39 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func postChatCompletionsQuota(c *gin.Context, info *relaycommon.RelayInfo, usage *dto.Usage) {
+	var containAudioTokens = usage.CompletionTokenDetails.AudioTokens > 0 || usage.PromptTokensDetails.AudioTokens > 0
+	var containsAudioRatios = ratio_setting.ContainsAudioRatio(info.OriginModelName) || ratio_setting.ContainsAudioCompletionRatio(info.OriginModelName)
+
+	if containAudioTokens && containsAudioRatios {
+		service.PostAudioConsumeQuota(c, info, usage, "")
+	} else {
+		service.PostTextConsumeQuota(c, info, usage, nil)
+	}
+}
+
+func shouldFallbackChatCompletionsToResponses(info *relaycommon.RelayInfo, request *dto.GeneralOpenAIRequest, err *types.NewAPIError, passThroughGlobal bool) bool {
+	if info == nil || request == nil || err == nil {
+		return false
+	}
+	if err.GetErrorCode() != types.ErrorCodeEmptyResponse {
+		return false
+	}
+	if info.RelayMode != relayconstant.RelayModeChatCompletions {
+		return false
+	}
+	if passThroughGlobal {
+		return false
+	}
+	if info.ChannelMeta != nil && info.ChannelSetting.PassThroughBodyEnabled {
+		return false
+	}
+	if info.SendResponseCount > 0 {
+		return false
+	}
+	return true
+}
+
 func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.NewAPIError) {
 	info.InitChannelMeta(c)
 
@@ -81,14 +114,7 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 			return newApiErr
 		}
 
-		var containAudioTokens = usage.CompletionTokenDetails.AudioTokens > 0 || usage.PromptTokensDetails.AudioTokens > 0
-		var containsAudioRatios = ratio_setting.ContainsAudioRatio(info.OriginModelName) || ratio_setting.ContainsAudioCompletionRatio(info.OriginModelName)
-
-		if containAudioTokens && containsAudioRatios {
-			service.PostAudioConsumeQuota(c, info, usage, "")
-		} else {
-			service.PostTextConsumeQuota(c, info, usage, nil)
-		}
+		postChatCompletionsQuota(c, info, usage)
 		return nil
 	}
 
@@ -196,6 +222,7 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 	if resp != nil {
 		httpResp = resp.(*http.Response)
 		info.IsStream = info.IsStream || strings.HasPrefix(httpResp.Header.Get("Content-Type"), "text/event-stream")
+		relaycommon.ApplyResponseTraceHeaders(c, info)
 		if httpResp.StatusCode != http.StatusOK {
 			newApiErr := service.RelayErrorHandler(c.Request.Context(), httpResp, false)
 			// reset status code 重置状态码
@@ -206,18 +233,20 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 
 	usage, newApiErr := adaptor.DoResponse(c, httpResp, info)
 	if newApiErr != nil {
+		if shouldFallbackChatCompletionsToResponses(info, request, newApiErr, passThroughGlobal) {
+			logger.LogInfo(c, fmt.Sprintf("empty chat completions stream for model %s on channel #%d; retrying via responses compatibility", info.OriginModelName, info.ChannelId))
+			fallbackUsage, fallbackErr := chatCompletionsViaResponses(c, info, adaptor, request)
+			if fallbackErr == nil {
+				postChatCompletionsQuota(c, info, fallbackUsage)
+				return nil
+			}
+			logger.LogError(c, fmt.Sprintf("responses compatibility fallback failed for model %s on channel #%d: %s", info.OriginModelName, info.ChannelId, fallbackErr.ErrorWithStatusCode()))
+		}
 		// reset status code 重置状态码
 		service.ResetStatusCode(newApiErr, statusCodeMappingStr)
 		return newApiErr
 	}
 
-	var containAudioTokens = usage.(*dto.Usage).CompletionTokenDetails.AudioTokens > 0 || usage.(*dto.Usage).PromptTokensDetails.AudioTokens > 0
-	var containsAudioRatios = ratio_setting.ContainsAudioRatio(info.OriginModelName) || ratio_setting.ContainsAudioCompletionRatio(info.OriginModelName)
-
-	if containAudioTokens && containsAudioRatios {
-		service.PostAudioConsumeQuota(c, info, usage.(*dto.Usage), "")
-	} else {
-		service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)
-	}
+	postChatCompletionsQuota(c, info, usage.(*dto.Usage))
 	return nil
 }

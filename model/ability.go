@@ -3,6 +3,7 @@ package model
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 
@@ -12,6 +13,30 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
+
+func buildExcludedAbilitySet(excludedChannelIds []int) map[int]struct{} {
+	if len(excludedChannelIds) == 0 {
+		return nil
+	}
+	excluded := make(map[int]struct{}, len(excludedChannelIds))
+	for _, channelId := range excludedChannelIds {
+		excluded[channelId] = struct{}{}
+	}
+	return excluded
+}
+
+func buildSortedAbilityPriorities(abilities []Ability) []int {
+	uniquePriorities := make(map[int]struct{})
+	for _, ability := range abilities {
+		uniquePriorities[int(lo.FromPtrOr(ability.Priority, int64(0)))] = struct{}{}
+	}
+	sortedUniquePriorities := make([]int, 0, len(uniquePriorities))
+	for priority := range uniquePriorities {
+		sortedUniquePriorities = append(sortedUniquePriorities, priority)
+	}
+	sort.Sort(sort.Reverse(sort.IntSlice(sortedUniquePriorities)))
+	return sortedUniquePriorities
+}
 
 type Ability struct {
 	Group     string  `json:"group" gorm:"type:varchar(64);primaryKey;autoIncrement:false"`
@@ -88,7 +113,7 @@ func getPriority(group string, model string, retry int) (int, error) {
 	return priorityToUse, nil
 }
 
-func getChannelQuery(group string, model string, retry int) (*gorm.DB, error) {
+func getChannelQuery(group string, model string, retry int, excludedChannelIds []int) (*gorm.DB, error) {
 	maxPrioritySubQuery := DB.Model(&Ability{}).Select("MAX(priority)").Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, model, true)
 	channelQuery := DB.Where(commonGroupCol+" = ? and model = ? and enabled = ? and priority = (?)", group, model, true, maxPrioritySubQuery)
 	if retry != 0 {
@@ -103,22 +128,39 @@ func getChannelQuery(group string, model string, retry int) (*gorm.DB, error) {
 	return channelQuery, nil
 }
 
-func GetChannel(group string, model string, retry int) (*Channel, error) {
+func GetChannel(group string, model string, retry int, excludedChannelIds []int) (*Channel, error) {
 	var abilities []Ability
 
-	var err error = nil
-	channelQuery, err := getChannelQuery(group, model, retry)
-	if err != nil {
-		return nil, err
-	}
+	channelQuery := DB.Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, model, true)
 	if common.UsingSQLite || common.UsingPostgreSQL {
-		err = channelQuery.Order("weight DESC").Find(&abilities).Error
+		if err := channelQuery.Order("priority DESC, weight DESC").Find(&abilities).Error; err != nil {
+			return nil, err
+		}
 	} else {
-		err = channelQuery.Order("weight DESC").Find(&abilities).Error
+		if err := channelQuery.Order("priority DESC, weight DESC").Find(&abilities).Error; err != nil {
+			return nil, err
+		}
 	}
-	if err != nil {
-		return nil, err
+	if len(abilities) == 0 {
+		return nil, nil
 	}
+	excluded := buildExcludedAbilitySet(excludedChannelIds)
+	filtered := make([]Ability, 0, len(abilities))
+	for _, priority := range buildSortedAbilityPriorities(abilities) {
+		for _, ability := range abilities {
+			if int(lo.FromPtrOr(ability.Priority, int64(0))) != priority {
+				continue
+			}
+			if _, skip := excluded[ability.ChannelId]; skip {
+				continue
+			}
+			filtered = append(filtered, ability)
+		}
+		if len(filtered) > 0 {
+			break
+		}
+	}
+	abilities = filtered
 	channel := Channel{}
 	if len(abilities) > 0 {
 		// Randomly choose one
@@ -139,7 +181,7 @@ func GetChannel(group string, model string, retry int) (*Channel, error) {
 	} else {
 		return nil, nil
 	}
-	err = DB.First(&channel, "id = ?", channel.Id).Error
+	err := DB.First(&channel, "id = ?", channel.Id).Error
 	return &channel, err
 }
 

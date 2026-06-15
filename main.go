@@ -200,11 +200,16 @@ func main() {
 	if port == "" {
 		port = strconv.Itoa(*common.Port)
 	}
+	listenHost := os.Getenv("LISTEN_HOST")
+	listenAddr := ":" + port
+	if listenHost != "" {
+		listenAddr = listenHost + ":" + port
+	}
 
 	// Log startup success message
 	common.LogStartupSuccess(startTime, port)
 
-	err = server.Run(":" + port)
+	err = server.Run(listenAddr)
 	if err != nil {
 		common.FatalLog("failed to start HTTP server: " + err.Error())
 	}

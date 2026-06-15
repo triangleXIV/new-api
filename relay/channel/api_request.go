@@ -95,6 +95,8 @@ var passthroughSkipHeaderNamesLower = map[string]struct{}{
 
 var headerPassthroughRegexCache sync.Map // map[string]*regexp.Regexp
 
+const imageRelayAttemptTimeout = 3 * time.Minute
+
 func getHeaderPassthroughRegex(pattern string) (*regexp.Regexp, error) {
 	pattern = strings.TrimSpace(pattern)
 	if pattern == "" {
@@ -304,13 +306,69 @@ func applyHeaderOverrideToRequest(req *http.Request, headerOverride map[string]s
 	}
 }
 
+func isImageRelayMode(info *common.RelayInfo) bool {
+	if info == nil {
+		return false
+	}
+	switch info.RelayMode {
+	case constant.RelayModeImagesGenerations, constant.RelayModeImagesEdits:
+		return true
+	default:
+		return false
+	}
+}
+
+func upstreamAttemptTimeout(info *common.RelayInfo) time.Duration {
+	if info == nil {
+		return 0
+	}
+	if isImageRelayMode(info) {
+		return imageRelayAttemptTimeout
+	}
+	return info.GetFirstResponseTimeout()
+}
+
+func upstreamRequestContext(c *gin.Context, info *common.RelayInfo) context.Context {
+	if c == nil || c.Request == nil {
+		return context.Background()
+	}
+	reqCtx := c.Request.Context()
+
+	// For streaming requests, detach from client cancellation
+	if info != nil && info.IsStream {
+		return context.WithoutCancel(reqCtx)
+	}
+
+	// For non-streaming requests (e.g., image generation),
+	// use server-side timeout to enable channel retry
+	if info != nil {
+		timeout := upstreamAttemptTimeout(info)
+		if timeout > 0 {
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			if isImageRelayMode(info) {
+				return ctx
+			}
+			go func() {
+				select {
+				case <-reqCtx.Done():
+					cancel()
+				case <-ctx.Done():
+				}
+			}()
+			return ctx
+		}
+	}
+
+	return reqCtx
+}
+
 func DoApiRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody io.Reader) (*http.Response, error) {
 	fullRequestURL, err := a.GetRequestURL(info)
 	if err != nil {
 		return nil, fmt.Errorf("get request url failed: %w", err)
 	}
 	logger.LogDebug(c, "fullRequestURL: %s", fullRequestURL)
-	req, err := http.NewRequest(c.Request.Method, fullRequestURL, requestBody)
+	req, err := http.NewRequestWithContext(upstreamRequestContext(c, info), c.Request.Method, fullRequestURL, requestBody)
 	if err != nil {
 		return nil, fmt.Errorf("new request failed: %w", err)
 	}
@@ -340,7 +398,7 @@ func DoFormRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBod
 		return nil, fmt.Errorf("get request url failed: %w", err)
 	}
 	logger.LogDebug(c, "fullRequestURL: %s", fullRequestURL)
-	req, err := http.NewRequest(c.Request.Method, fullRequestURL, requestBody)
+	req, err := http.NewRequestWithContext(upstreamRequestContext(c, info), c.Request.Method, fullRequestURL, requestBody)
 	if err != nil {
 		return nil, fmt.Errorf("new request failed: %w", err)
 	}
@@ -484,6 +542,34 @@ func sendPingData(c *gin.Context, mutex *sync.Mutex) error {
 func DoRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http.Response, error) {
 	return doRequest(c, req, info)
 }
+
+func isTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	type timeout interface {
+		Timeout() bool
+	}
+	var timeoutErr timeout
+	if errors.As(err, &timeoutErr) && timeoutErr.Timeout() {
+		return true
+	}
+	return errors.Is(err, context.DeadlineExceeded)
+}
+
+func clientClosedRequestError(err error) *types.NewAPIError {
+	message := "client closed request"
+	if err != nil && err.Error() != "" {
+		message = err.Error()
+	}
+	return types.NewOpenAIError(
+		errors.New(message),
+		types.ErrorCodeClientClosedRequest,
+		499,
+		types.ErrOptionWithSkipRetry(),
+	)
+}
+
 func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http.Response, error) {
 	var client *http.Client
 	var err error
@@ -494,6 +580,17 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 		}
 	} else {
 		client = service.GetHttpClient()
+	}
+
+	attemptTimeout := time.Duration(0)
+	if info != nil && info.IsStream {
+		firstResponseTimeout := info.GetFirstResponseTimeout()
+		if firstResponseTimeout > 0 {
+			attemptTimeout = firstResponseTimeout
+			client = service.CloneHttpClientWithResponseHeaderTimeout(client, firstResponseTimeout)
+		}
+	} else if info != nil {
+		attemptTimeout = upstreamAttemptTimeout(info)
 	}
 
 	var stopPinger context.CancelFunc
@@ -514,9 +611,30 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 		}
 	}
 
+	if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+		return nil, clientClosedRequestError(c.Request.Context().Err())
+	}
+
 	resp, err := client.Do(req)
 	if err != nil {
 		logger.LogError(c, "do request failed: "+err.Error())
+		if attemptTimeout > 0 && isTimeoutError(err) {
+			if c != nil && c.Request != nil && c.Request.Context().Err() != nil && !isImageRelayMode(info) {
+				return nil, clientClosedRequestError(c.Request.Context().Err())
+			}
+			timeoutMessage := fmt.Sprintf("upstream request timeout after %s", attemptTimeout)
+			if info != nil && info.IsStream {
+				timeoutMessage = fmt.Sprintf("upstream first response timeout after %s", attemptTimeout)
+			}
+			return nil, types.NewOpenAIError(
+				errors.New(timeoutMessage),
+				types.ErrorCodeChannelResponseTimeExceeded,
+				http.StatusServiceUnavailable,
+			)
+		}
+		if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+			return nil, clientClosedRequestError(c.Request.Context().Err())
+		}
 		return nil, types.NewError(err, types.ErrorCodeDoRequestFailed, types.ErrOptionWithHideErrMsg("upstream error: do request failed"))
 	}
 	if resp == nil {
