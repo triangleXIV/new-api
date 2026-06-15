@@ -29,6 +29,25 @@ func OpenaiImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 		return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
 	}
 
+	if convertedBody, upstreamUsage, newAPIError, handled := handleModelScopeImageResponse(c, info, responseBody); handled {
+		if newAPIError != nil {
+			return nil, newAPIError
+		}
+		if convertedBody != nil {
+			responseBody = convertedBody
+		}
+		if upstreamUsage != nil {
+			service.IOCopyBytesGracefully(c, resp, responseBody)
+			normalizeOpenAIUsage(upstreamUsage)
+			applyUsagePostProcessing(info, upstreamUsage, responseBody)
+			return upstreamUsage, nil
+		}
+	}
+
+	if _, _, newAPIError, handled := handleOpenAIImageSuccessResponse(info, responseBody); handled && newAPIError != nil {
+		return nil, newAPIError
+	}
+
 	var usageResp dto.SimpleResponse
 	err = common.Unmarshal(responseBody, &usageResp)
 	if err != nil {
@@ -198,6 +217,19 @@ func OpenaiImageJSONAsStreamHandler(c *gin.Context, info *relaycommon.RelayInfo,
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
+	}
+
+	if convertedBody, _, newAPIError, handled := handleModelScopeImageResponse(c, info, responseBody); handled {
+		if newAPIError != nil {
+			return nil, newAPIError
+		}
+		if convertedBody != nil {
+			responseBody = convertedBody
+		}
+	}
+
+	if _, _, newAPIError, handled := handleOpenAIImageSuccessResponse(info, responseBody); handled && newAPIError != nil {
+		return nil, newAPIError
 	}
 
 	var imageResp dto.ImageResponse

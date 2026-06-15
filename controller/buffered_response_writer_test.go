@@ -45,3 +45,12 @@ func TestImageRelayAttemptBufferDropsFailedAttemptBody(t *testing.T) {
 	require.JSONEq(t, `{"data":[{"url":"https://example.com/final.png"}]}`, recorder.Body.String())
 	require.Equal(t, "application/json", recorder.Header().Get("Content-Type"))
 }
+
+func TestShouldRetryEmptyImageResponseError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	err := types.NewOpenAIError(errors.New("image upstream returned no images"), types.ErrorCodeEmptyResponse, http.StatusBadGateway)
+
+	require.True(t, shouldRetry(c, err, 1))
+}

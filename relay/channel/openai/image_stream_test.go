@@ -9,6 +9,8 @@ import (
 
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -27,6 +29,7 @@ func newImageTestContext(t *testing.T, body, contentType string, isStream bool) 
 	}
 	info := &relaycommon.RelayInfo{
 		ChannelMeta: &relaycommon.ChannelMeta{},
+		RelayMode:   relayconstant.RelayModeImagesGenerations,
 		IsStream:    isStream,
 	}
 	return c, recorder, resp, info
@@ -114,11 +117,10 @@ func TestOpenaiImageHandlersReturnJSONError(t *testing.T) {
 		usage, err := OpenaiImageHandler(c, info, resp)
 		require.Nil(t, usage)
 		require.NotNil(t, err)
-		require.Equal(t, http.StatusOK, err.StatusCode)
+		require.Equal(t, http.StatusBadGateway, err.StatusCode)
+		require.Equal(t, types.ErrorCodeBadResponse, err.GetErrorCode())
 		oaiError := err.ToOpenAIError()
-		require.Equal(t, "content moderation failed", oaiError.Message)
-		require.Equal(t, "upstream_error", oaiError.Type)
-		require.Equal(t, "content_moderation_failed", oaiError.Code)
+		require.Contains(t, oaiError.Message, "content moderation failed")
 		require.Empty(t, recorder.Body.String())
 	})
 
@@ -128,10 +130,45 @@ func TestOpenaiImageHandlersReturnJSONError(t *testing.T) {
 		usage, err := OpenaiImageStreamHandler(c, info, resp)
 		require.Nil(t, usage)
 		require.NotNil(t, err)
-		require.Equal(t, http.StatusOK, err.StatusCode)
-		require.Equal(t, "content moderation failed", err.ToOpenAIError().Message)
+		require.Equal(t, http.StatusBadGateway, err.StatusCode)
+		require.Equal(t, types.ErrorCodeBadResponse, err.GetErrorCode())
+		require.Contains(t, err.ToOpenAIError().Message, "content moderation failed")
 		require.Empty(t, recorder.Body.String())
 	})
+}
+
+func TestOpenaiImageHandlerReturnsRetryableErrorForEmptyHTTP200ImageResponse(t *testing.T) {
+	oldMode := gin.Mode()
+	gin.SetMode(gin.TestMode)
+	t.Cleanup(func() { gin.SetMode(oldMode) })
+
+	tests := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "empty data",
+			body: `{"data":[]}`,
+		},
+		{
+			name: "image entry without content",
+			body: `{"data":[{}]}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, recorder, resp, info := newImageTestContext(t, tt.body, "application/json", false)
+
+			usage, err := OpenaiImageHandler(c, info, resp)
+			require.Nil(t, usage)
+			require.NotNil(t, err)
+			require.Equal(t, http.StatusBadGateway, err.StatusCode)
+			require.Equal(t, types.ErrorCodeEmptyResponse, err.GetErrorCode())
+			require.False(t, types.IsSkipRetryError(err))
+			require.Empty(t, recorder.Body.String())
+		})
+	}
 }
 
 // TestOpenaiImageStreamHandlerRecordsUpstreamErrorEvent verifies that an error
