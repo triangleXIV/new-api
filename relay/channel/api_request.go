@@ -95,8 +95,6 @@ var passthroughSkipHeaderNamesLower = map[string]struct{}{
 
 var headerPassthroughRegexCache sync.Map // map[string]*regexp.Regexp
 
-const imageRelayAttemptTimeout = 3 * time.Minute
-
 func getHeaderPassthroughRegex(pattern string) (*regexp.Regexp, error) {
 	pattern = strings.TrimSpace(pattern)
 	if pattern == "" {
@@ -323,7 +321,7 @@ func upstreamAttemptTimeout(info *common.RelayInfo) time.Duration {
 		return 0
 	}
 	if isImageRelayMode(info) {
-		return imageRelayAttemptTimeout
+		return operation_setting.GetRelayTimeoutSetting().ImageAttemptTimeout()
 	}
 	return info.GetFirstResponseTimeout()
 }

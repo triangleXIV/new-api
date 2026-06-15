@@ -13,6 +13,7 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -41,14 +42,21 @@ func TestProcessHeaderOverride_ChannelTestSkipsPassthroughRules(t *testing.T) {
 	require.Empty(t, headers)
 }
 
-func TestUpstreamAttemptTimeout_ImageRelayUsesFixedThreeMinuteTimeout(t *testing.T) {
+func TestUpstreamAttemptTimeout_ImageRelayUsesConfiguredTimeout(t *testing.T) {
+	timeoutSetting := operation_setting.GetRelayTimeoutSetting()
+	oldImageAttemptSeconds := timeoutSetting.ImageAttemptSeconds
+	timeoutSetting.ImageAttemptSeconds = 45
+	t.Cleanup(func() {
+		timeoutSetting.ImageAttemptSeconds = oldImageAttemptSeconds
+	})
+
 	info := &relaycommon.RelayInfo{
 		RelayMode:   relayconstant.RelayModeImagesEdits,
 		UsingGroup:  "vip",
 		ChannelMeta: &relaycommon.ChannelMeta{},
 	}
 
-	require.Equal(t, 3*time.Minute, upstreamAttemptTimeout(info))
+	require.Equal(t, 45*time.Second, upstreamAttemptTimeout(info))
 }
 
 func TestProcessHeaderOverride_ChannelTestSkipsClientHeaderPlaceholder(t *testing.T) {

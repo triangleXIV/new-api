@@ -225,6 +225,43 @@ func TestGeminiChatHandlerUsesEstimatedPromptTokensWhenUsagePromptMissing(t *tes
 	require.Equal(t, 110, usage.TotalTokens)
 }
 
+func TestGeminiChatHandlerReturnsRetryableErrorOnEmptyCandidates(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+	info := &relaycommon.RelayInfo{
+		RelayFormat:     types.RelayFormatOpenAI,
+		OriginModelName: "gemini-3-flash-preview",
+		ChannelMeta: &relaycommon.ChannelMeta{
+			UpstreamModelName: "gemini-3-flash-preview",
+		},
+	}
+	info.SetEstimatePromptTokens(20)
+
+	payload := dto.GeminiChatResponse{
+		Candidates: []dto.GeminiChatCandidate{},
+		UsageMetadata: dto.GeminiUsageMetadata{
+			PromptTokenCount: 20,
+			TotalTokenCount:  20,
+		},
+	}
+	body, err := common.Marshal(payload)
+	require.NoError(t, err)
+
+	resp := &http.Response{
+		Body: io.NopCloser(bytes.NewReader(body)),
+	}
+
+	usage, newAPIError := GeminiChatHandler(c, info, resp)
+	require.NotNil(t, usage)
+	require.NotNil(t, newAPIError)
+	require.Equal(t, types.ErrorCodeEmptyResponse, newAPIError.GetErrorCode())
+	require.False(t, types.IsSkipRetryError(newAPIError))
+	require.Empty(t, recorder.Body.String())
+}
+
 func TestGeminiStreamHandlerUsesEstimatedPromptTokensWhenUsagePromptMissing(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())

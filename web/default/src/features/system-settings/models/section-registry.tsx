@@ -60,6 +60,18 @@ const MODELS_SECTIONS = [
             ping_interval_seconds:
               settings['general_setting.ping_interval_seconds'],
           },
+          relay_timeout_setting: {
+            default_first_response_seconds:
+              settings['relay_timeout_setting.default_first_response_seconds'],
+            extended_first_response_seconds:
+              settings['relay_timeout_setting.extended_first_response_seconds'],
+            public_first_response_seconds:
+              settings['relay_timeout_setting.public_first_response_seconds'],
+            vip_first_response_seconds:
+              settings['relay_timeout_setting.vip_first_response_seconds'],
+            image_attempt_seconds:
+              settings['relay_timeout_setting.image_attempt_seconds'],
+          },
         }}
       />
     ),

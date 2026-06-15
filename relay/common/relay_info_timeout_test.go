@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -61,4 +62,28 @@ func TestRelayInfoResetStreamAttemptState(t *testing.T) {
 	assert.NotNil(t, info.StreamStatus)
 	assert.False(t, info.StreamStatus.HasErrors())
 	assert.Equal(t, StreamEndReasonNone, info.StreamStatus.EndReason)
+}
+
+func TestRelayInfoGetFirstResponseTimeoutUsesConfiguredValues(t *testing.T) {
+	timeoutSetting := operation_setting.GetRelayTimeoutSetting()
+	oldDefault := timeoutSetting.DefaultFirstResponseSeconds
+	oldExtended := timeoutSetting.ExtendedFirstResponseSeconds
+	oldPublic := timeoutSetting.PublicFirstResponseSeconds
+	oldVIP := timeoutSetting.VIPFirstResponseSeconds
+	t.Cleanup(func() {
+		timeoutSetting.DefaultFirstResponseSeconds = oldDefault
+		timeoutSetting.ExtendedFirstResponseSeconds = oldExtended
+		timeoutSetting.PublicFirstResponseSeconds = oldPublic
+		timeoutSetting.VIPFirstResponseSeconds = oldVIP
+	})
+
+	timeoutSetting.DefaultFirstResponseSeconds = 11
+	timeoutSetting.ExtendedFirstResponseSeconds = 22
+	timeoutSetting.PublicFirstResponseSeconds = 33
+	timeoutSetting.VIPFirstResponseSeconds = 44
+
+	assert.Equal(t, 11*time.Second, (&RelayInfo{UsingGroup: "other"}).GetFirstResponseTimeout())
+	assert.Equal(t, 22*time.Second, (&RelayInfo{UsingGroup: "default"}).GetFirstResponseTimeout())
+	assert.Equal(t, 33*time.Second, (&RelayInfo{UsingGroup: "public"}).GetFirstResponseTimeout())
+	assert.Equal(t, 44*time.Second, (&RelayInfo{UsingGroup: "vip"}).GetFirstResponseTimeout())
 }

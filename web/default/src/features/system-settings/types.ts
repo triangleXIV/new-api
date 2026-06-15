@@ -142,6 +142,11 @@ export type ModelSettings = {
   'global.chat_completions_to_responses_policy': string
   'general_setting.ping_interval_enabled': boolean
   'general_setting.ping_interval_seconds': number
+  'relay_timeout_setting.default_first_response_seconds': number
+  'relay_timeout_setting.extended_first_response_seconds': number
+  'relay_timeout_setting.public_first_response_seconds': number
+  'relay_timeout_setting.vip_first_response_seconds': number
+  'relay_timeout_setting.image_attempt_seconds': number
   'gemini.safety_settings': string
   'gemini.version_settings': string
   'gemini.supported_imagine_models': string

@@ -95,6 +95,13 @@ const schema = z.object({
     ping_interval_enabled: z.boolean(),
     ping_interval_seconds: z.coerce.number().min(1),
   }),
+  relay_timeout_setting: z.object({
+    default_first_response_seconds: z.coerce.number().int().min(0).max(86400),
+    extended_first_response_seconds: z.coerce.number().int().min(0).max(86400),
+    public_first_response_seconds: z.coerce.number().int().min(0).max(86400),
+    vip_first_response_seconds: z.coerce.number().int().min(0).max(86400),
+    image_attempt_seconds: z.coerce.number().int().min(0).max(86400),
+  }),
 })
 
 type GlobalModelSettingsFormValues = z.output<typeof schema>
@@ -106,6 +113,11 @@ type FlatGlobalModelSettings = {
   'global.chat_completions_to_responses_policy': string
   'general_setting.ping_interval_enabled': boolean
   'general_setting.ping_interval_seconds': number
+  'relay_timeout_setting.default_first_response_seconds': number
+  'relay_timeout_setting.extended_first_response_seconds': number
+  'relay_timeout_setting.public_first_response_seconds': number
+  'relay_timeout_setting.vip_first_response_seconds': number
+  'relay_timeout_setting.image_attempt_seconds': number
 }
 
 const flattenGlobalValues = (
@@ -125,6 +137,16 @@ const flattenGlobalValues = (
     values.general_setting.ping_interval_enabled,
   'general_setting.ping_interval_seconds':
     values.general_setting.ping_interval_seconds,
+  'relay_timeout_setting.default_first_response_seconds':
+    values.relay_timeout_setting.default_first_response_seconds,
+  'relay_timeout_setting.extended_first_response_seconds':
+    values.relay_timeout_setting.extended_first_response_seconds,
+  'relay_timeout_setting.public_first_response_seconds':
+    values.relay_timeout_setting.public_first_response_seconds,
+  'relay_timeout_setting.vip_first_response_seconds':
+    values.relay_timeout_setting.vip_first_response_seconds,
+  'relay_timeout_setting.image_attempt_seconds':
+    values.relay_timeout_setting.image_attempt_seconds,
 })
 
 function normalizeJsonText(value: string, fallback: string) {
@@ -399,6 +421,180 @@ export function GlobalSettingsCard({ defaultValues }: GlobalSettingsCardProps) {
                 <FormDescription>
                   {t(
                     'Recommended to keep this high to avoid upstream throttling.'
+                  )}
+                </FormDescription>
+                <FormMessage />
+              </FormItem>
+            )}
+          />
+
+          <Separator />
+
+          <div className='space-y-2'>
+            <h3 className='text-base font-semibold'>{t('Relay Timeouts')}</h3>
+            <p className='text-muted-foreground text-xs'>
+              {t(
+                'Controls how long a channel attempt may wait before retrying another channel. Use 0 to disable a timeout.'
+              )}
+            </p>
+          </div>
+
+          <FormField
+            control={form.control}
+            name='relay_timeout_setting.default_first_response_seconds'
+            render={({ field }) => (
+              <FormItem>
+                <FormLabel>
+                  {t('Default Group First Response Timeout (seconds)')}
+                </FormLabel>
+                <FormControl>
+                  <Input
+                    type='number'
+                    min={0}
+                    max={86400}
+                    className='w-28'
+                    value={
+                      field.value === undefined || field.value === null
+                        ? ''
+                        : String(field.value)
+                    }
+                    onChange={(event) => field.onChange(event.target.value)}
+                    onBlur={field.onBlur}
+                    name={field.name}
+                    ref={field.ref}
+                  />
+                </FormControl>
+                <FormDescription>
+                  {t('Used by groups without a dedicated timeout rule.')}
+                </FormDescription>
+                <FormMessage />
+              </FormItem>
+            )}
+          />
+
+          <FormField
+            control={form.control}
+            name='relay_timeout_setting.extended_first_response_seconds'
+            render={({ field }) => (
+              <FormItem>
+                <FormLabel>
+                  {t('Extended Group First Response Timeout (seconds)')}
+                </FormLabel>
+                <FormControl>
+                  <Input
+                    type='number'
+                    min={0}
+                    max={86400}
+                    className='w-28'
+                    value={
+                      field.value === undefined || field.value === null
+                        ? ''
+                        : String(field.value)
+                    }
+                    onChange={(event) => field.onChange(event.target.value)}
+                    onBlur={field.onBlur}
+                    name={field.name}
+                    ref={field.ref}
+                  />
+                </FormControl>
+                <FormDescription>
+                  {t('Used by default, anthropic, and openai groups.')}
+                </FormDescription>
+                <FormMessage />
+              </FormItem>
+            )}
+          />
+
+          <FormField
+            control={form.control}
+            name='relay_timeout_setting.public_first_response_seconds'
+            render={({ field }) => (
+              <FormItem>
+                <FormLabel>
+                  {t('Public Group First Response Timeout (seconds)')}
+                </FormLabel>
+                <FormControl>
+                  <Input
+                    type='number'
+                    min={0}
+                    max={86400}
+                    className='w-28'
+                    value={
+                      field.value === undefined || field.value === null
+                        ? ''
+                        : String(field.value)
+                    }
+                    onChange={(event) => field.onChange(event.target.value)}
+                    onBlur={field.onBlur}
+                    name={field.name}
+                    ref={field.ref}
+                  />
+                </FormControl>
+                <FormDescription>
+                  {t('Used by public and gongyi groups.')}
+                </FormDescription>
+                <FormMessage />
+              </FormItem>
+            )}
+          />
+
+          <FormField
+            control={form.control}
+            name='relay_timeout_setting.vip_first_response_seconds'
+            render={({ field }) => (
+              <FormItem>
+                <FormLabel>
+                  {t('VIP Group First Response Timeout (seconds)')}
+                </FormLabel>
+                <FormControl>
+                  <Input
+                    type='number'
+                    min={0}
+                    max={86400}
+                    className='w-28'
+                    value={
+                      field.value === undefined || field.value === null
+                        ? ''
+                        : String(field.value)
+                    }
+                    onChange={(event) => field.onChange(event.target.value)}
+                    onBlur={field.onBlur}
+                    name={field.name}
+                    ref={field.ref}
+                  />
+                </FormControl>
+                <FormDescription>{t('Used by the vip group.')}</FormDescription>
+                <FormMessage />
+              </FormItem>
+            )}
+          />
+
+          <FormField
+            control={form.control}
+            name='relay_timeout_setting.image_attempt_seconds'
+            render={({ field }) => (
+              <FormItem>
+                <FormLabel>{t('Image Attempt Timeout (seconds)')}</FormLabel>
+                <FormControl>
+                  <Input
+                    type='number'
+                    min={0}
+                    max={86400}
+                    className='w-28'
+                    value={
+                      field.value === undefined || field.value === null
+                        ? ''
+                        : String(field.value)
+                    }
+                    onChange={(event) => field.onChange(event.target.value)}
+                    onBlur={field.onBlur}
+                    name={field.name}
+                    ref={field.ref}
+                  />
+                </FormControl>
+                <FormDescription>
+                  {t(
+                    'Used by non-streaming image generation and edit attempts.'
                   )}
                 </FormDescription>
                 <FormMessage />

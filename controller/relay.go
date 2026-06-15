@@ -271,7 +271,17 @@ func shouldBufferRelayAttemptResponse(info *relaycommon.RelayInfo) bool {
 		return false
 	}
 	switch info.RelayMode {
-	case relayconstant.RelayModeImagesGenerations, relayconstant.RelayModeImagesEdits:
+	case relayconstant.RelayModeChatCompletions,
+		relayconstant.RelayModeCompletions,
+		relayconstant.RelayModeEmbeddings,
+		relayconstant.RelayModeImagesGenerations,
+		relayconstant.RelayModeImagesEdits,
+		relayconstant.RelayModeAudioTranscription,
+		relayconstant.RelayModeAudioTranslation,
+		relayconstant.RelayModeRerank,
+		relayconstant.RelayModeResponses,
+		relayconstant.RelayModeResponsesCompact,
+		relayconstant.RelayModeGemini:
 		return true
 	default:
 		return false
@@ -296,10 +306,74 @@ func finishRelayAttemptResponseBuffer(c *gin.Context, originalWriter gin.Respons
 	if relayErr != nil {
 		return relayErr
 	}
+	if err := relayAttemptErrorFromBufferedResponse(bufferedWriter); err != nil {
+		return err
+	}
 	if err := bufferedWriter.FlushTo(originalWriter); err != nil {
 		return types.NewErrorWithStatusCode(err, types.ErrorCodeBadResponse, http.StatusInternalServerError, types.ErrOptionWithSkipRetry())
 	}
 	return nil
+}
+
+func relayAttemptErrorFromBufferedResponse(bufferedWriter *bufferedResponseWriter) *types.NewAPIError {
+	if bufferedWriter == nil || !bufferedWriter.Written() {
+		return nil
+	}
+
+	statusCode := bufferedWriter.Status()
+	if statusCode == 0 {
+		statusCode = http.StatusOK
+	}
+	body := strings.TrimSpace(string(bufferedWriter.BodyBytes()))
+	if body == "" {
+		if statusCode >= http.StatusBadRequest {
+			return types.NewOpenAIError(
+				fmt.Errorf("handler wrote empty error response with status code %d", statusCode),
+				types.ErrorCodeBadResponseStatusCode,
+				statusCode,
+			)
+		}
+		return nil
+	}
+
+	var errResponse dto.GeneralErrorResponse
+	if err := common.Unmarshal([]byte(body), &errResponse); err != nil {
+		if statusCode >= http.StatusBadRequest {
+			return types.NewOpenAIError(
+				fmt.Errorf("handler wrote invalid error response with status code %d", statusCode),
+				types.ErrorCodeBadResponseBody,
+				statusCode,
+			)
+		}
+		return nil
+	}
+	rawError := strings.TrimSpace(string(errResponse.Error))
+	hasErrorField := rawError != "" && rawError != "null"
+	if statusCode < http.StatusBadRequest && !hasErrorField {
+		return nil
+	}
+
+	effectiveStatusCode := statusCode
+	if effectiveStatusCode >= http.StatusOK && effectiveStatusCode < http.StatusMultipleChoices {
+		effectiveStatusCode = http.StatusBadGateway
+	}
+
+	if openAIError := errResponse.TryToOpenAIError(); openAIError != nil {
+		return types.WithOpenAIError(*openAIError, effectiveStatusCode)
+	}
+
+	message := strings.TrimSpace(errResponse.ToMessage())
+	if message == "" {
+		if statusCode >= http.StatusBadRequest {
+			return types.NewOpenAIError(
+				fmt.Errorf("handler wrote error response with status code %d", statusCode),
+				types.ErrorCodeBadResponseStatusCode,
+				statusCode,
+			)
+		}
+		return nil
+	}
+	return types.NewOpenAIError(errors.New(message), types.ErrorCodeBadResponse, effectiveStatusCode)
 }
 
 func fastTokenCountMetaForPricing(request dto.Request) *types.TokenCountMeta {

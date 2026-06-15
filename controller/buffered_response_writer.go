@@ -79,6 +79,13 @@ func (w *bufferedResponseWriter) Size() int {
 	return w.size
 }
 
+func (w *bufferedResponseWriter) BodyBytes() []byte {
+	if w == nil {
+		return nil
+	}
+	return w.body.Bytes()
+}
+
 func (w *bufferedResponseWriter) Flush() {
 	w.WriteHeaderNow()
 }

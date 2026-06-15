@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/setting/model_setting"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
@@ -28,11 +29,14 @@ type ThinkingContentInfo struct {
 }
 
 const (
-	DefaultFirstResponseTimeout  = 30 * time.Second
-	ExtendedFirstResponseTimeout = 3 * time.Minute
-	PublicFirstResponseTimeout   = 3 * time.Minute
+	DefaultFirstResponseTimeout  = time.Duration(operation_setting.DefaultRelayTimeoutDefaultFirstResponseSeconds) * time.Second
+	ExtendedFirstResponseTimeout = time.Duration(operation_setting.DefaultRelayTimeoutExtendedFirstResponseSeconds) * time.Second
+	PublicFirstResponseTimeout   = time.Duration(operation_setting.DefaultRelayTimeoutPublicFirstResponseSeconds) * time.Second
 )
 
+// Deprecated: relay first-response timeout is configured through
+// relay_timeout_setting.vip_first_response_seconds. This variable is retained
+// for older tests and integrations that override the VIP timeout directly.
 var VIPFirstResponseTimeout = DefaultFirstResponseTimeout
 
 const (
@@ -690,20 +694,22 @@ func (info *RelayInfo) GetFirstResponseTimeout() time.Duration {
 		return 0
 	}
 
+	timeoutSetting := operation_setting.GetRelayTimeoutSetting()
 	// Group-specific timeouts
 	groupName := strings.TrimSpace(strings.ToLower(info.UsingGroup))
 	switch groupName {
 	case "vip":
-		if VIPFirstResponseTimeout <= 0 {
-			return 0
+		timeout := timeoutSetting.VIPFirstResponseTimeout()
+		if timeout == DefaultFirstResponseTimeout && VIPFirstResponseTimeout != DefaultFirstResponseTimeout {
+			return VIPFirstResponseTimeout
 		}
-		return VIPFirstResponseTimeout
+		return timeout
 	case "default", "anthropic", "openai":
-		return ExtendedFirstResponseTimeout
+		return timeoutSetting.ExtendedFirstResponseTimeout()
 	case "公益", "public", "gongyi":
-		return PublicFirstResponseTimeout
+		return timeoutSetting.PublicFirstResponseTimeout()
 	default:
-		return DefaultFirstResponseTimeout
+		return timeoutSetting.DefaultFirstResponseTimeout()
 	}
 }
 
